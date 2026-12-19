@@ -33,24 +33,21 @@ struct ContentView: View {
     @State private var showAccount = false
     @State private var showDownloads = false
     @FocusState private var searchFocused: Bool
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var isPad: Bool { UIDevice.current.userInterfaceIdiom == .pad }
     private var showingVideoDetail: Bool { engine.current != nil && engine.inlinePlayerVisible }
 
     var body: some View {
         GeometryReader { geometry in
+            let topNavigation = isPad && geometry.size.width >= 700 && !typeSize.isAccessibilitySize
             VStack(spacing: 0) {
-                if !engine.fullScreen { header }
+                if !engine.fullScreen { header(topNavigation: topNavigation) }
                 if showSearch && !engine.fullScreen { searchBar }
-                playerArea(size: geometry.size)
-                ZStack {
-                    WebSurface(webView: engine.feedWeb)
-                        .opacity(engine.showBrowser ? 1 : 0.01)
-                        .allowsHitTesting(engine.showBrowser && !engine.fullScreen)
-                        .accessibilityHidden(!engine.showBrowser || engine.fullScreen)
-                    if !engine.showBrowser { nativeFeed.background(canvas) }
-                }.frame(maxHeight: engine.fullScreen ? 0 : .infinity).clipped()
-                    .accessibilityElement(children: .contain).accessibilityHidden(engine.fullScreen)
+                GeometryReader { workspace in
+                    watchWorkspace(size: workspace.size)
+                }
                 if engine.showBrowser && !engine.fullScreen { browserBar }
-                if !engine.fullScreen { tabBar }
+                if !engine.fullScreen && !topNavigation { tabBar }
             }
         }
         .ignoresSafeArea(.container, edges: engine.fullScreen ? .all : [])
@@ -70,7 +67,34 @@ struct ContentView: View {
         }
     }
 
-    private var header: some View {
+    private func watchWorkspace(size: CGSize) -> some View {
+        let sideBySide = isPad && showingVideoDetail && !engine.fullScreen && !engine.showBrowser
+            && size.width >= 960 && size.width > size.height && !typeSize.isAccessibilitySize
+        let layout = sideBySide ? AnyLayout(HStackLayout(alignment: .top, spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+        let playerWidth = sideBySide ? (size.width * 0.64).rounded() : size.width
+        let heightLimit = isPad ? size.height * (sideBySide ? 0.77 : 0.52) : 260
+        let inlineHeight = min(playerWidth * 9 / 16, heightLimit)
+        let feedWidth = sideBySide ? size.width - playerWidth : size.width
+        let columnCount = isPad && !typeSize.isAccessibilitySize ? max(1, Int((feedWidth - 16) / 302)) : 1
+        let columns = Array(repeating: GridItem(.flexible(minimum: 0), spacing: 18, alignment: .top), count: columnCount)
+
+        return layout {
+            playerArea(height: engine.fullScreen ? size.height : inlineHeight, showChannel: sideBySide)
+                .frame(width: playerWidth)
+            ZStack {
+                WebSurface(webView: engine.feedWeb)
+                    .opacity(engine.showBrowser ? 1 : 0.01)
+                    .allowsHitTesting(engine.showBrowser && !engine.fullScreen)
+                    .accessibilityHidden(!engine.showBrowser || engine.fullScreen)
+                if !engine.showBrowser { nativeFeed(columns: columns, besidePlayer: sideBySide).background(canvas) }
+            }
+            .frame(width: feedWidth)
+            .frame(maxHeight: engine.fullScreen ? 0 : .infinity).clipped()
+            .accessibilityElement(children: .contain).accessibilityHidden(engine.fullScreen)
+        }
+    }
+
+    private func header(topNavigation: Bool) -> some View {
         HStack(spacing: 10) {
             if showingVideoDetail {
                 Button { engine.dismissInlinePlayer() } label: {
@@ -87,6 +111,22 @@ struct ContentView: View {
                 Text("YOUR TIME. YOUR FEED.").font(.system(size: 8, weight: .semibold, design: .rounded)).tracking(1.8).foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
+            if topNavigation {
+                HStack(spacing: 4) {
+                    ForEach(FeedTab.allCases, id: \.self) { tab in
+                        Button { engine.tapTab(tab) } label: {
+                            Label(tab.rawValue, systemImage: tabIcon(tab))
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 12).frame(minHeight: 44)
+                                .background(engine.tab == tab ? panel : .clear, in: Capsule())
+                        }
+                        .foregroundStyle(engine.tab == tab ? accent : .secondary)
+                        .accessibilityAddTraits(engine.tab == tab ? .isSelected : [])
+                        .accessibilityIdentifier("tab-\(tab.rawValue)")
+                    }
+                }
+                Spacer(minLength: 4)
+            }
             Button { withAnimation { showSearch.toggle(); searchFocused = showSearch } } label: { Image(systemName: "magnifyingglass").frame(width: 34, height: 40) }.accessibilityLabel("Search")
             Button { showAccount = true } label: { Image(systemName: account.signedIn ? "person.crop.circle.fill" : "person.crop.circle").frame(width: 30, height: 40) }.accessibilityLabel("YouTube account")
             Button { showSettings = true } label: { Image(systemName: "slider.horizontal.3").frame(width: 34, height: 40) }.accessibilityLabel("Settings")
@@ -108,7 +148,7 @@ struct ContentView: View {
     }
     private func performSearch() { searchFocused = false; engine.search(search) }
 
-    private var nativeFeed: some View {
+    private func nativeFeed(columns: [GridItem], besidePlayer: Bool) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 20) {
                 if engine.tab == .library {
@@ -120,18 +160,20 @@ struct ContentView: View {
                         }.pickerStyle(.segmented)
                     }
                     if librarySegment == 0 {
-                        DownloadLibraryView(engine: engine, openSettings: { showDownloads = true })
+                        DownloadLibraryView(engine: engine, columns: columns, openSettings: { showDownloads = true })
                     } else {
                         if engine.history.isEmpty {
-                            emptyState(icon: "clock", title: "Pick up where you left off", text: "Videos you open will appear here, saved only on this iPhone.")
+                            emptyState(icon: "clock", title: "Pick up where you left off", text: "Videos you open will appear here, saved only on this device.")
                         }
-                        videoList(engine.history)
+                        videoList(engine.history, columns: columns)
                     }
                 } else if showingVideoDetail {
-                    if let video = engine.current, let id = video.channelID {
-                        HStack { Text(video.channel).font(.headline); Spacer(); subscriptionButton(ChannelRule(id: id, title: video.channel)) }
+                    if besidePlayer && !engine.videos.isEmpty {
+                        Text(engine.query.isEmpty ? engine.tab.rawValue : "Search results").font(.headline)
+                    } else if !besidePlayer, let video = engine.current {
+                        playerChannel(video)
                     }
-                    videoList(engine.videos)
+                    videoList(engine.videos, columns: columns)
                 } else if engine.tab == .subscriptions && !account.signedIn {
                     sectionHeading("Your subscriptions", subtitle: "Your channels will appear here after you sign in.")
                     emptyState(icon: "person.crop.circle", title: "Please sign in", text: "Connect your Google account to see the channels you subscribe to on YouTube.")
@@ -149,7 +191,9 @@ struct ContentView: View {
                         }.padding(14).background(panel, in: RoundedRectangle(cornerRadius: 16))
                     }
                     if engine.tab == .home { topics }
-                    if engine.loading && engine.videos.isEmpty { loadingCards }
+                    if engine.loading && engine.videos.isEmpty {
+                        LazyVGrid(columns: columns) { loadingCards }
+                    }
                     else if engine.videos.isEmpty {
                         emptyState(icon: engine.tab == .subscriptions ? "person.crop.circle" : "sparkle.magnifyingglass", title: engine.tab == .subscriptions ? "No recent videos" : "Start with something you love", text: engine.message ?? "Search for a video or sign in to YouTube for your personal recommendations.")
                         HStack {
@@ -163,7 +207,7 @@ struct ContentView: View {
                     if engine.subscriptionFeed, !engine.videos.isEmpty, let message = engine.message {
                         Text(message).font(.subheadline).foregroundStyle(.secondary)
                     }
-                    videoList(engine.videos)
+                    videoList(engine.videos, columns: columns)
                     if !engine.videos.isEmpty && !engine.subscriptionFeed {
                         Button { engine.loadMore() } label: { Label("Load more videos", systemImage: "arrow.down").frame(maxWidth: .infinity) }.buttonStyle(.bordered).padding(.top, 5)
                     }
@@ -245,15 +289,15 @@ struct ContentView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("followingChannel-\(channel?.id ?? "all")")
     }
-    private func videoList(_ items: [Video]) -> some View {
-        LazyVStack(spacing: 24) {
+    private func videoList(_ items: [Video], columns: [GridItem]) -> some View {
+        LazyVGrid(columns: columns, spacing: 24) {
             ForEach(items) { video in
                 VStack(alignment: .leading, spacing: 12) {
                     Button { engine.play(video) } label: {
                         ZStack(alignment: .bottomTrailing) {
                             Thumbnail(video: video).aspectRatio(16 / 9, contentMode: .fit).clipShape(RoundedRectangle(cornerRadius: 17))
                             if !video.duration.isEmpty { Text(video.duration).font(.system(size: 11, weight: .semibold, design: .monospaced)).padding(.horizontal, 6).padding(.vertical, 4).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 5)).padding(9) }
-                        }
+                        }.contentShape(Rectangle())
                     }.buttonStyle(.plain).accessibilityLabel("Play \(video.title)").accessibilityIdentifier("video-\(video.id)")
                     HStack(alignment: .top, spacing: 12) {
                         ZStack { Circle().fill(panel).frame(width: 34, height: 34); Text(String((video.channel.isEmpty ? "Y" : video.channel).prefix(1))).font(.subheadline.bold()).foregroundStyle(accent) }
@@ -295,7 +339,17 @@ struct ContentView: View {
         }.frame(maxWidth: .infinity, alignment: .leading).padding(24).background(panel, in: RoundedRectangle(cornerRadius: 22))
     }
 
-    private func playerArea(size: CGSize) -> some View {
+    @ViewBuilder private func playerChannel(_ video: Video) -> some View {
+        if let id = video.channelID {
+            HStack {
+                Text(video.channel).font(.headline)
+                Spacer()
+                subscriptionButton(ChannelRule(id: id, title: video.channel))
+            }
+        }
+    }
+
+    private func playerArea(height: CGFloat, showChannel: Bool) -> some View {
         VStack(spacing: 0) {
             ZStack {
                 WebSurface(webView: engine.playerWeb).opacity(engine.nativeActive ? 0.01 : 1)
@@ -307,12 +361,13 @@ struct ContentView: View {
                 }
                 else if engine.current != nil && engine.inlinePlayerVisible { WebVideoControls(engine: engine) }
             }
-            .frame(height: engine.current != nil && engine.inlinePlayerVisible ? (engine.fullScreen ? size.height : min(size.width * 9 / 16, 260)) : 0)
+            .frame(height: showingVideoDetail ? height : 0)
             .clipped()
             if let video = engine.current, engine.inlinePlayerVisible, !engine.fullScreen {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(alignment: .top) {
                             Text(video.title).font(.subheadline.weight(.semibold)).lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                .accessibilityIdentifier("nowPlayingTitle")
                             Menu {
                                 Button { startDownload(video) } label: { Label("Download current video", systemImage: "arrow.down.circle") }
                                 ShareLink(item: video.url)
@@ -325,6 +380,7 @@ struct ContentView: View {
                             Spacer()
                             Text("\(time(engine.elapsed)) / \(time(engine.duration))").monospacedDigit().accessibilityIdentifier("playbackTime")
                         }.font(.system(size: 10)).foregroundStyle(.secondary)
+                        if showChannel { playerChannel(video) }
                         if let record = offline.record(video.id) {
                             VStack(alignment: .leading, spacing: 6) {
                                 HStack(spacing: 8) {
@@ -351,12 +407,20 @@ struct ContentView: View {
             Button("Done") { engine.finishBrowsing() }.font(.subheadline.bold())
         }.padding(.horizontal, 18).background(panel)
     }
+    private func tabIcon(_ tab: FeedTab) -> String {
+        switch tab {
+        case .home: return engine.tab == tab ? "house.fill" : "house"
+        case .subscriptions: return "play.rectangle.on.rectangle"
+        case .library: return engine.tab == tab ? "square.stack.fill" : "square.stack"
+        }
+    }
+
     private var tabBar: some View {
         HStack {
             ForEach(FeedTab.allCases, id: \.self) { tab in
                 Button { engine.tapTab(tab) } label: {
                     VStack(spacing: 5) {
-                        Image(systemName: tab == .home ? (engine.tab == tab ? "house.fill" : "house") : tab == .subscriptions ? "play.rectangle.on.rectangle" : (engine.tab == tab ? "square.stack.fill" : "square.stack")).font(.system(size: 20))
+                        Image(systemName: tabIcon(tab)).font(.system(size: 20))
                         Text(tab.rawValue).font(.system(size: 10, weight: .medium))
                     }.foregroundStyle(engine.tab == tab ? accent : .secondary).frame(maxWidth: .infinity).frame(height: 52)
                 }.accessibilityIdentifier("tab-\(tab.rawValue)")
@@ -369,7 +433,9 @@ struct ContentView: View {
             Form {
                 Section {
                     Label("A calmer way to watch.", systemImage: "play.rectangle.fill").font(.headline)
-                    Text("Better YouTube · version 0.12").font(.caption).foregroundStyle(.secondary)
+                    if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String {
+                        Text("Better YouTube · version \(version)").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
                 Section("Your YouTube") {
                     Button { showSettings = false; DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { showAccount = true } } label: { Label("Sign in / manage account", systemImage: "person.crop.circle") }
@@ -384,10 +450,10 @@ struct ContentView: View {
                 Section {
                     Toggle("Background playback", isOn: $engine.backgroundAudio).onChange(of: engine.backgroundAudio) { _, _ in engine.applySettings() }
                 } header: { Text("Keep listening") } footer: { Text("Native playback supports background audio and lock-screen controls. When a video uses the web player, try Picture in Picture before leaving the app. Background playback is experimental and may vary by video.") }
-                Section("On this iPhone") {
+                Section("On this device") {
                     LabeledContent("Downloaded videos", value: String(offline.records.filter { $0.state == "ready" }.count))
                     Button("Clear watch history", role: .destructive) { engine.clearHistory() }
-                    Text("History and offline videos stay on this iPhone. Google tokens stay in its Keychain. The companion receives video IDs and channel rules; it does not receive your Google login.").font(.caption).foregroundStyle(.secondary)
+                    Text("History and offline videos stay on this device. Google tokens stay in its Keychain. The companion receives video IDs and channel rules; it does not receive your Google login.").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .navigationTitle("Make it yours").navigationBarTitleDisplayMode(.inline)
@@ -534,13 +600,18 @@ private struct WebVideoControls: View {
                     }
                 }.padding(.horizontal, 12).padding(.vertical, engine.fullScreen ? 40 : 4)
                 HStack(spacing: 44) {
-                    Button { engine.seek(by: -15) } label: { Image(systemName: "gobackward.15") }
+                    Button { engine.seek(by: -15) } label: {
+                        Image(systemName: "gobackward.15").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
                         .accessibilityLabel("Back 15 seconds in video")
                     Button { engine.togglePlay() } label: {
                         Image(systemName: engine.playing || engine.startingPlayback ? "pause.fill" : "play.fill")
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
                     }.accessibilityLabel(engine.playing || engine.startingPlayback ? "Pause in video" : "Play in video")
                         .accessibilityIdentifier("videoOverlayPlayPause")
-                    Button { engine.seek(by: 15) } label: { Image(systemName: "goforward.15") }
+                    Button { engine.seek(by: 15) } label: {
+                        Image(systemName: "goforward.15").frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
                         .accessibilityLabel("Forward 15 seconds in video")
                 }.font(.system(size: 30, weight: .semibold)).foregroundStyle(.white)
                     .buttonStyle(.plain)
@@ -672,7 +743,7 @@ struct Thumbnail: View {
     var body: some View {
         GeometryReader { geometry in
             AsyncImage(url: video.thumbnail) { image in image.resizable().scaledToFill() } placeholder: { panel.overlay { Image(systemName: "play.rectangle").font(.title).foregroundStyle(.white.opacity(0.2)) } }
-                .frame(width: geometry.size.width, height: geometry.size.height).clipped()
+                .frame(width: geometry.size.width, height: geometry.size.height).clipped().contentShape(Rectangle())
         }
     }
 }
