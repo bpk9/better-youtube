@@ -57,6 +57,52 @@ final class BetterYouTubeUITests: XCTestCase {
         attach(app, "Web timestamp playback")
     }
 
+    @MainActor func testIPadFeedAndPlayerReflowOnRotation() throws {
+        try XCTSkipUnless(UIDevice.current.userInterfaceIdiom == .pad, "Exercises the iPad layout")
+        let device = XCUIDevice.shared
+        device.orientation = .portrait
+        defer { device.orientation = .portrait }
+        let app = XCUIApplication()
+        app.launchArguments = ["--following-filter-test"]
+        app.launch()
+        app.buttons["tab-Following"].tap()
+        let first = app.buttons["Play Channel 01 upload 1"]
+        let second = app.buttons["Play Channel 01 upload 2"]
+        XCTAssertTrue(second.waitForExistence(timeout: 10))
+        XCTAssertEqual(first.frame.minY, second.frame.minY, accuracy: 2)
+        XCTAssertLessThan(first.frame.maxX, second.frame.minX)
+        attach(app, "iPad portrait feed")
+
+        first.tap()
+        let player = app.buttons["videoSurface"]
+        XCTAssertTrue(player.waitForExistence(timeout: 5))
+        XCTAssertLessThanOrEqual(player.frame.maxY, first.frame.minY)
+        device.orientation = .landscapeLeft
+        try XCTSkipUnless(app.frame.width >= 960, "Wide landscape window required for side-by-side playback")
+        let rotated = expectation(for: NSPredicate { _, _ in
+            first.frame.minX >= player.frame.maxX
+        }, evaluatedWith: nil)
+        wait(for: [rotated], timeout: 5)
+        XCTAssertGreaterThan(player.frame.height, 260)
+        attach(app, "iPad landscape player and feed")
+
+        player.tap()
+        app.buttons["Full screen"].tap()
+        XCTAssertTrue(app.buttons["Exit full screen"].waitForExistence(timeout: 3))
+        XCTAssertGreaterThanOrEqual(player.frame.width, app.frame.width - 2)
+        app.buttons["Exit full screen"].tap()
+        second.tap()
+        XCTAssertEqual(app.staticTexts["nowPlayingTitle"].label, "Channel 01 upload 2")
+        device.orientation = .portrait
+        let stacked = expectation(for: NSPredicate { _, _ in
+            player.frame.maxY <= first.frame.minY
+        }, evaluatedWith: nil)
+        wait(for: [stacked], timeout: 5)
+        app.buttons["backToFeed"].tap()
+        XCTAssertFalse(player.exists)
+        XCTAssertEqual(first.frame.minY, second.frame.minY, accuracy: 2)
+    }
+
     @MainActor func testFollowingFeedFailureOffersRetry() throws {
         let app = XCUIApplication()
         app.launchArguments = ["--subscription-permission-test"]
@@ -539,7 +585,7 @@ final class BetterYouTubeUITests: XCTestCase {
         app.segmentedControls.buttons["History"].tap()
         XCTAssertFalse(app.buttons["openDownloads"].exists)
         app.segmentedControls.buttons["Downloads"].tap()
-        XCTAssertTrue(app.buttons["openDownloads"].exists)
+        XCTAssertTrue(app.buttons["openDownloads"].waitForExistence(timeout: 5), app.debugDescription)
     }
 
     @MainActor func testOfflineDownloadAndLocalPlayback() throws {

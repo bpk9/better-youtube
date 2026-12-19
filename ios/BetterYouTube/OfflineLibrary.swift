@@ -34,25 +34,57 @@ struct CompanionConnection {
     let url: URL
     let token: String
     let certificateSHA256: String
-    static func load() -> CompanionConnection? {
+    private static let storageKey = "companion-pairing-v1"
+    static let bundled: CompanionConnection? = {
         guard let path = Bundle.main.url(forResource: "Connection", withExtension: "plist"),
-              let data = try? Data(contentsOf: path),
-              let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String],
-              let raw = values["ServerURL"], let url = URL(string: raw), url.scheme == "https",
+              let data = try? Data(contentsOf: path) else { return nil }
+        return parse(data)
+    }()
+
+    static func load() -> CompanionConnection? {
+        if let bundled {
+            if SecureStore.read("companion-token") != bundled.token {
+                SecureStore.save(bundled.token, key: "companion-token")
+            }
+            return bundled
+        }
+        guard let encoded = SecureStore.read(storageKey), let data = Data(base64Encoded: encoded) else { return nil }
+        return parse(data)
+    }
+
+    static func importPairing(from file: URL) throws {
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        guard let data = try handle.read(upToCount: 16_385), data.count <= 16_384,
+              let pairing = parse(data) else { throw CocoaError(.fileReadCorruptFile) }
+        let values = ["ServerURL": pairing.url.absoluteString, "ServerToken": pairing.token, "CertificateSHA256": pairing.certificateSHA256]
+        let canonical = try PropertyListSerialization.data(fromPropertyList: values, format: .binary, options: 0)
+        let encoded = canonical.base64EncodedString()
+        SecureStore.save(encoded, key: storageKey)
+        guard SecureStore.read(storageKey) == encoded else { throw CocoaError(.fileWriteUnknown) }
+    }
+
+    private static func parse(_ data: Data) -> CompanionConnection? {
+        guard let values = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String],
+              let raw = values["ServerURL"], let url = URL(string: raw), url.scheme == "https", url.host != nil,
+              url.user == nil, url.password == nil,
               let token = values["ServerToken"], token.count >= 32,
-              let pin = values["CertificateSHA256"], pin.count == 64 else { return nil }
-        // The build bootstrap is private; subsequent access uses the device Keychain.
-        if SecureStore.read("companion-token") != token { SecureStore.save(token, key: "companion-token") }
-        return CompanionConnection(url: url, token: SecureStore.read("companion-token") ?? token, certificateSHA256: pin.lowercased())
+              token.rangeOfCharacter(from: .controlCharacters) == nil,
+              let pin = values["CertificateSHA256"], pin.utf8.count == 64, pin.allSatisfy({ $0.isHexDigit }) else { return nil }
+        return CompanionConnection(url: url, token: token, certificateSHA256: pin.lowercased())
     }
 }
 
 enum SecureStore {
     static func save(_ value: String, key: String) {
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "BetterYouTube", kSecAttrAccount as String: key]
-        SecItemDelete(query as CFDictionary)
+        let data = Data(value.utf8)
+        let update = [kSecValueData as String: data]
+        guard SecItemUpdate(query as CFDictionary, update as CFDictionary) == errSecItemNotFound else { return }
         var attributes = query
-        attributes[kSecValueData as String] = Data(value.utf8)
+        attributes[kSecValueData as String] = data
         attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         SecItemAdd(attributes as CFDictionary, nil)
     }
@@ -198,7 +230,7 @@ class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
             persist()
         } catch {
             connected = false
-            self.error = "Can’t reach the companion. Downloads already on this iPhone still work. \(error.localizedDescription)"
+            self.error = "Can’t reach the companion. Downloads already on this device still work. \(error.localizedDescription)"
         }
     }
     private func beginTransfer(_ job: ServerJob) {
@@ -206,7 +238,7 @@ class PinnedSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendab
         let reserved = records.filter { activeIDs.contains($0.id) }.reduce(Int64(0)) { $0 + $1.bytes }
         guard job.bytes > 0, job.bytes <= 500 * 1024 * 1024, storageBytes + reserved + job.bytes <= storageLimit else { fail(job.video.id, "The 2 GB offline limit is full, or this video is too large. Remove a download and retry."); return }
         let available = (try? Self.directory.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?.volumeAvailableCapacityForImportantUsage ?? 0
-        guard available > job.bytes + 256 * 1024 * 1024 else { fail(job.video.id, "This iPhone needs more free storage."); return }
+        guard available > job.bytes + 256 * 1024 * 1024 else { fail(job.video.id, "This device needs more free storage."); return }
         do {
             var req = try request("v1/media/" + job.video.id)
             req.allowsCellularAccess = !wifiOnly

@@ -1,16 +1,19 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct DownloadsView: View {
     @ObservedObject private var library = OfflineLibrary.shared
     @Environment(\.dismiss) private var dismiss
     @State private var channel = ""
     @State private var adding = false
+    @State private var choosingPairing = false
+    @State private var pairingMessage: String?
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     HStack { Label("Offline library", systemImage: "arrow.down.circle.fill").font(.headline); Spacer(); if library.syncing { ProgressView() } }
-                    Text("\(ByteCountFormatter.string(fromByteCount: library.storageBytes, countStyle: .file)) of 2 GB on this iPhone").font(.caption).foregroundStyle(.secondary)
+                    Text("\(ByteCountFormatter.string(fromByteCount: library.storageBytes, countStyle: .file)) of 2 GB on this device").font(.caption).foregroundStyle(.secondary)
                     Toggle("Download on Wi-Fi only", isOn: $library.wifiOnly).onChange(of: library.wifiOnly) { _, value in UserDefaults.standard.set(value, forKey: "downloadWiFiOnly") }
                     Text("Changes apply to newly started transfers. Downloads already in progress keep their original network preference.").font(.caption2).foregroundStyle(.secondary)
                     Button("Sync downloads now") { Task { await library.sync() } }.disabled(library.syncing || !library.isConfigured)
@@ -21,6 +24,12 @@ struct DownloadsView: View {
                     Section {
                         Label(library.connected ? "Companion connected" : "Companion offline", systemImage: library.connected ? "checkmark.shield" : "wifi.slash")
                         if let error = library.error { Text(error).font(.caption).foregroundStyle(.orange) }
+                    }
+                }
+                if CompanionConnection.bundled == nil {
+                    Section {
+                        Button("Import companion pairing file") { choosingPairing = true }
+                        if let pairingMessage { Text(pairingMessage).font(.caption) }
                     }
                 }
                 Section {
@@ -43,6 +52,16 @@ struct DownloadsView: View {
             .navigationTitle("Download settings").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
             .task { await library.sync() }
+            .fileImporter(isPresented: $choosingPairing, allowedContentTypes: [.propertyList]) { result in
+                do {
+                    try CompanionConnection.importPairing(from: result.get())
+                    pairingMessage = "Pairing saved. Quit and reopen Better YouTube to connect."
+                } catch CocoaError.userCancelled {
+                    return
+                } catch {
+                    pairingMessage = "Couldn’t import the pairing file. Choose your companion’s Connection.plist."
+                }
+            }
 
         }
     }
@@ -50,6 +69,7 @@ struct DownloadsView: View {
 
 struct DownloadLibraryView: View {
     @ObservedObject var engine: YouTubeEngine
+    let columns: [GridItem]
     var openSettings: () -> Void
     @ObservedObject private var library = OfflineLibrary.shared
     @State private var removing: DownloadRecord?
@@ -91,15 +111,15 @@ struct DownloadLibraryView: View {
             }
             if !pending.isEmpty {
                 Text("In progress & needs attention").font(.headline)
-                ForEach(pending) { record in downloadCard(record) }
+                LazyVGrid(columns: columns, spacing: 18) { ForEach(pending) { record in downloadCard(record) } }
             }
             if !ready.isEmpty {
                 Text("Available offline").font(.headline)
-                LazyVStack(spacing: 18) { ForEach(ready) { record in downloadCard(record) } }
+                LazyVGrid(columns: columns, spacing: 18) { ForEach(ready) { record in downloadCard(record) } }
             }
         }
         .task { await library.sync() }
-        .confirmationDialog("Remove this download from your iPhone?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+        .confirmationDialog("Remove this download from this device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
             Button("Remove download", role: .destructive) { if let record = removing { library.remove(record.id) }; removing = nil }
         }
     }
@@ -125,7 +145,7 @@ struct DownloadLibraryView: View {
                 }.buttonStyle(.plain).disabled(!completed)
                     .accessibilityLabel("Play offline \(record.video.title)").accessibilityIdentifier(completed ? "offline-\(record.id)" : "download-thumbnail-\(record.id)")
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(record.video.title).font(.subheadline.weight(.semibold)).lineLimit(2)
+                    Text(record.video.title).font(.subheadline.weight(.semibold)).fixedSize(horizontal: false, vertical: true)
                     if !record.video.channel.isEmpty { Text(record.video.channel).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                     if record.automatic { Text("Automatic download").font(.caption2).foregroundStyle(.secondary) }
                 }.frame(maxWidth: .infinity, alignment: .leading)
@@ -148,7 +168,7 @@ struct DownloadLibraryView: View {
                 ProgressView(value: record.progress).tint(accent)
                     .accessibilityLabel("Download progress").accessibilityValue("\(Int(record.progress * 100)) percent")
             }
-            if let error = record.error { Text(error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
+            if record.state == "failed", let error = record.error { Text(error.contains("Requested format is not available") ? "YouTube did not offer a compatible offline version of this video." : error).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true) }
         }.padding(14).background(panel, in: RoundedRectangle(cornerRadius: 18))
     }
 
@@ -159,7 +179,7 @@ extension DownloadRecord {
         switch state {
         case "ready": return "Available offline · " + ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
         case "requesting": return "Requesting download…"
-        case "queued": return "Queued · waiting to prepare"
+        case "queued": return error == nil ? "Queued · waiting to prepare" : "Waiting to retry automatically"
         case "preparing": return "Preparing video…"
         case "waiting": return "Waiting to transfer…"
         case "waitingForNetwork": return "Waiting for a connection…"
