@@ -152,6 +152,8 @@ struct CaptionTrack: Identifiable, Decodable, Equatable {
     override init() {
         func web() -> WKWebView {
             let config = WKWebViewConfiguration()
+            // The feed and player load m.youtube.com, including in wide iPad windows.
+            config.defaultWebpagePreferences.preferredContentMode = .mobile
             config.websiteDataStore = .default()
             config.allowsInlineMediaPlayback = true
             config.allowsPictureInPictureMediaPlayback = true
